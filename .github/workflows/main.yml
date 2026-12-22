@@ -7,7 +7,7 @@ on:
 
 jobs:
   build-skia:
-    name: Build Skia (Android ARM64)
+    name: Build Skia (Android ARM64, no-GPU)
     runs-on: ubuntu-latest
     timeout-minutes: 180
 
@@ -39,20 +39,27 @@ jobs:
       - name: Generate GN build files
         working-directory: skia
         run: |
-          # Perubahan kunci vs versi sebelumnya:
-          #   + skia_enable_gpu=false         → matikan Ganesh/Graphite/Vulkan/GL/VMA
-          #   + skia_use_partition_alloc=false → matikan allocator shim (__real_*)
-          #   - linkLibraries -lEGL -lGLESv2  → tidak perlu tanpa GPU
+          # Kunci perbaikan:
+          # - is_official_build=false  : agar skia_enable_gpu=false dihormati
+          # - is_debug=false           : tetap release build (-O2)
+          # - skia_enable_gpu/ganesh/graphite=false : matikan GPU 2x (belt & suspenders)
+          # - skia_use_vulkan/gl/metal=false : matikan backend GPU
+          # - extra_cflags -O2         : pastikan optimasi release tetap aktif
           bin/gn gen out/arm64 --args="
             ndk=\"$ANDROID_HOME/ndk/$NDK_VERSION\"
             ndk_api=26
             target_os=\"android\"
             target_cpu=\"arm64\"
-            is_official_build=true
+            is_debug=false
+            is_official_build=false
             is_component_build=false
-            extra_cflags=[\"-DSKIA_DLL\"]
+            extra_cflags=[\"-DSKIA_DLL\", \"-O2\"]
             skia_enable_gpu=false
-            skia_use_partition_alloc=false
+            skia_enable_ganesh=false
+            skia_enable_graphite=false
+            skia_use_vulkan=false
+            skia_use_gl=false
+            skia_use_metal=false
             skia_use_system_libpng=false
             skia_use_system_freetype2=false
             skia_use_system_libjpeg_turbo=false
@@ -69,21 +76,36 @@ jobs:
             skia_use_libwebp_decode=false
           "
 
+      - name: Verify GN args took effect
+        working-directory: skia
+        run: |
+          echo "=== Resolved GN values ==="
+          bin/gn args out/arm64 --list --short | grep -E 'skia_enable_gpu|skia_enable_ganesh|skia_enable_graphite|skia_use_vulkan|skia_use_gl|is_official_build' || true
+
       - name: Build static libraries
         working-directory: skia
         run: ninja -C out/arm64 skia
+
+      - name: Verify GPU code is absent
+        working-directory: skia/out/arm64
+        run: |
+          TOOLS="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "=== Cek simbol GPU di libskia.a ==="
+          if "$TOOLS/llvm-nm" -C --defined-only libskia.a 2>/dev/null | grep -E 'GrGLMakeEGLInterface|SkiaVMA|GrDirectContext' | head; then
+            echo "::error::GPU code masih ada di libskia.a — gn args tidak dihormati"
+            exit 1
+          fi
+          echo "GPU code tidak ada — bagus."
 
       - name: Link one standalone libskia.so
         working-directory: skia/out/arm64
         run: |
           TOOLS="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          # Kumpulkan semua archive statis, urutkan unik (hindari duplikat dari subdir)
           DEPS=$(find . -name '*.a' ! -name libskia.a | sort -u | tr '\n' ' ')
-          echo "=== Archives yang akan di-link ==="
-          echo "$DEPS" | tr ' ' '\n' | sort -u
-          echo "=== Jumlah archive ==="
-          echo "$DEPS" | wc -w
+          echo "=== Archives ==="
+          echo "$DEPS"
 
+          # Tanpa GPU, tidak perlu -lEGL -lGLESv2
           "$TOOLS/aarch64-linux-android26-clang++" -shared -o libskia.so \
             -Wl,--whole-archive libskia.a -Wl,--no-whole-archive \
             -Wl,--start-group $DEPS -Wl,--end-group \
@@ -97,19 +119,20 @@ jobs:
         working-directory: skia/out/arm64
         run: |
           TOOLS="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          echo "=== NEEDED libraries ==="
+          echo "=== NEEDED ==="
           "$TOOLS/llvm-readelf" -d libskia.so | grep NEEDED
 
-          if "$TOOLS/llvm-readelf" -d libskia.so | grep -E 'libraw_ptr|liballocator'; then
-            echo "::error::masih bergantung pada pustaka tambahan"
+          if "$TOOLS/llvm-readelf" -d libskia.so | grep -E 'libraw_ptr|liballocator|libGLES|libEGL'; then
+            echo "::error::Masih ada dependency tidak diharapkan"
             exit 1
           fi
 
           "$TOOLS/llvm-nm" -DC --defined-only libskia.so > exports.txt
-          wc -l exports.txt
-          # Cek beberapa simbol penting untuk memastikan Skia ter-export
-          grep -q 'SkCanvas::drawRect' exports.txt || { echo "::error::SkCanvas::drawRect tidak diekspor"; exit 1; }
-          grep -q 'SkBitmap::SkBitmap'  exports.txt || { echo "::error::SkBitmap tidak diekspor"; exit 1; }
+          echo "Jumlah exported symbols: $(wc -l < exports.txt)"
+          grep -q 'SkCanvas::drawRect' exports.txt || { echo "::error::SkCanvas::drawRect tidak ada"; exit 1; }
+          grep -q 'SkBitmap::SkBitmap'  exports.txt || { echo "::error::SkBitmap tidak ada"; exit 1; }
+          grep -q 'SkFont::setSize'     exports.txt || { echo "::error::SkFont tidak ada"; exit 1; }
+          echo "Semua simbol inti ter-export."
 
       - name: Prepare artifacts
         run: |
