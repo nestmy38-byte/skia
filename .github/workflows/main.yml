@@ -1,0 +1,115 @@
+name: Build Skia for Android
+
+on:
+  workflow_dispatch:  # Memungkinkan pemicu manual dari tab Actions
+  push:
+    branches: [ main ]
+
+jobs:
+  build-skia:
+    name: Build Skia (Android ARM64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          # Menginstal NDK terbaru yang tersedia di runner.
+          # Jika butuh versi spesifik, ganti dengan: ndk-version: '26.3.11579264'
+          packages: 'ndk;latest'
+
+      - name: Detect NDK Path
+        id: ndk
+        run: |
+          # Mencari direktori NDK yang baru saja diinstal
+          NDK_PATH=$(ls -d $ANDROID_HOME/ndk/* 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$NDK_PATH" ]; then
+            echo "::error::NDK tidak ditemukan di $ANDROID_HOME/ndk"
+            exit 1
+          fi
+          echo "path=$NDK_PATH" >> $GITHUB_OUTPUT
+          echo "Menggunakan NDK: $NDK_PATH"
+
+      - name: Clone Skia (shallow)
+        run: |
+          # --depth 1 untuk mempercepat clone (tidak butuh sejarah penuh)
+          git clone --depth 1 https://skia.googlesource.com/skia.git skia
+          cd skia
+          # Sinkronkan dependensi dengan retry loop untuk mengatasi kegagalan jaringan
+          for i in 1 2 3; do
+            echo "Menjalankan git-sync-deps (percobaan $i/3)..."
+            if python3 tools/git-sync-deps; then
+              echo "git-sync-deps berhasil."
+              break
+            fi
+            if [ $i -eq 3 ]; then
+              echo "::error::git-sync-deps gagal setelah 3 percobaan."
+              exit 1
+            fi
+            WAIT=$((i * 10))
+            echo "Gagal. Menunggu ${WAIT} detik sebelum mencoba lagi..."
+            sleep $WAIT
+          done
+
+      - name: Generate GN build files
+        working-directory: skia
+        run: |
+          # Argumen GN:
+          # - ndk: path absolut ke NDK
+          # - target_os="android": menargetkan Android
+          # - target_cpu="arm64": arsitektur ARM64 (sesuaikan untuk ABI lain)
+          # - is_official_build=true: build rilis teroptimasi
+          # - is_component_build=true: menghasilkan libskia.so (shared library)
+          # - skia_enable_pdf=false: menonaktifkan PDF untuk mengurangi ukuran
+          # - skia_use_libjpeg_turbo_decode=false: menonaktifkan decoder JPEG (opsional)
+          bin/gn gen out/arm64 --args='
+            ndk="${{ steps.ndk.outputs.path }}"
+            target_os="android"
+            target_cpu="arm64"
+            is_official_build=true
+            is_component_build=true
+            skia_enable_pdf=false
+            skia_use_libjpeg_turbo_decode=false
+          '
+
+      - name: Build Skia library
+        working-directory: skia
+        run: |
+          # Target "skia" hanya membangun library inti, bukan tool atau test
+          ninja -C out/arm64 skia
+
+      - name: Verify built artifacts
+        working-directory: skia
+        run: |
+          # Pastikan libskia.so ada dan merupakan file ELF yang valid
+          LIB_PATH="out/arm64/libskia.so"
+          if [ ! -f "$LIB_PATH" ]; then
+            echo "::error::libskia.so tidak ditemukan di $LIB_PATH"
+            exit 1
+          fi
+          file "$LIB_PATH"
+          ls -lh "$LIB_PATH"
+
+      - name: Prepare artifacts for upload
+        run: |
+          mkdir -p artifacts/include
+          # Salin library
+          cp skia/out/arm64/libskia.so artifacts/
+          # Salin header (direktori include dari Skia)
+          cp -r skia/include artifacts/include/
+          # (Opsional) Salin file .so dependensi lain jika ada
+          # cp skia/out/arm64/*.so artifacts/ 2>/dev/null || true
+          echo "Isi direktori artifacts:"
+          find artifacts -type f | head -n 20
+
+      - name: Upload Skia artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: skia-android-arm64
+          path: artifacts/
+          retention-days: 30
+          if-no-files-found: error
