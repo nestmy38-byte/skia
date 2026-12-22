@@ -12,7 +12,6 @@ jobs:
     timeout-minutes: 180
 
     env:
-      # Pin versi NDK. Jangan mengandalkan "latest" atau deteksi otomatis.
       NDK_VERSION: "26.3.11579264"
 
     steps:
@@ -30,7 +29,6 @@ jobs:
           NDK_PATH="$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}"
           if [ ! -d "$NDK_PATH" ]; then
             echo "::error::NDK versi ${{ env.NDK_VERSION }} tidak ditemukan di $NDK_PATH"
-            echo "Isi direktori ndk:"
             ls -la "$ANDROID_HOME/ndk" || true
             exit 1
           fi
@@ -72,15 +70,11 @@ jobs:
         run: |
           echo "Cek header yang dibutuhkan..."
           ls -l third_party/externals/libpng/png.h
-          ls -l third_party/externals/freetype2/include/ft2build.h
+          ls -l third_party/externals/freetype/include/ft2build.h
 
       - name: Generate GN build files
         working-directory: skia
         run: |
-          # Kunci perbaikan:
-          # - is_official_build=true mengaktifkan skia_use_system_* secara default.
-          # - Oleh karena itu, semua dependensi sistem harus di-set false agar
-          #   Skia memakai third_party/externals yang sudah di-sync.
           bin/gn gen out/arm64 --args='
             ndk="${{ steps.ndk.outputs.path }}"
             target_os="android"
