@@ -12,7 +12,6 @@ jobs:
     timeout-minutes: 180
 
     env:
-      # Naikkan ke r27d agar libc++ mendukung std::lexicographical_compare_three_way
       NDK_VERSION: "27.3.13750724"
 
     steps:
@@ -24,64 +23,30 @@ jobs:
         with:
           packages: 'ndk;27.3.13750724'
 
-      - name: Detect NDK Path (explicit version)
-        id: ndk
-        run: |
-          NDK_PATH="$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}"
-          if [ ! -d "$NDK_PATH" ]; then
-            echo "::error::NDK versi ${{ env.NDK_VERSION }} tidak ditemukan di $NDK_PATH"
-            ls -la "$ANDROID_HOME/ndk" || true
-            exit 1
-          fi
-          echo "path=$NDK_PATH" >> $GITHUB_OUTPUT
-          echo "Menggunakan NDK: $NDK_PATH"
-
       - name: Clone Skia (shallow)
-        run: |
-          git clone --depth 1 https://skia.googlesource.com/skia.git skia
-
-      - name: Cache Skia third_party externals
-        uses: actions/cache@v4
-        with:
-          path: skia/third_party/externals
-          key: skia-externals-${{ hashFiles('skia/DEPS') }}
-          restore-keys: |
-            skia-externals-
+        run: git clone --depth 1 https://skia.googlesource.com/skia.git skia
 
       - name: Sync Skia dependencies (with retry)
         working-directory: skia
         run: |
           for i in 1 2 3; do
-            echo "Menjalankan git-sync-deps (percobaan $i/3)..."
-            if python3 tools/git-sync-deps; then
-              echo "git-sync-deps berhasil."
-              break
-            fi
-            if [ $i -eq 3 ]; then
-              echo "::error::git-sync-deps gagal setelah 3 percobaan."
-              exit 1
-            fi
-            WAIT=$((i * 10))
-            echo "Gagal. Menunggu ${WAIT} detik sebelum mencoba lagi..."
-            sleep $WAIT
+            python3 tools/git-sync-deps && break
+            [ $i -eq 3 ] && exit 1
+            sleep $((i * 10))
           done
-
-      - name: Verify third_party headers exist
-        working-directory: skia
-        run: |
-          echo "Cek header yang dibutuhkan..."
-          ls -l third_party/externals/libpng/png.h
-          ls -l third_party/externals/freetype/include/ft2build.h
+          [ -x bin/gn ] || python3 bin/fetch-gn
 
       - name: Generate GN build files
         working-directory: skia
         run: |
-          bin/gn gen out/arm64 --args='
-            ndk="${{ steps.ndk.outputs.path }}"
-            target_os="android"
-            target_cpu="arm64"
+          bin/gn gen out/arm64 --args="
+            ndk=\"$ANDROID_HOME/ndk/$NDK_VERSION\"
+            ndk_api=26
+            target_os=\"android\"
+            target_cpu=\"arm64\"
             is_official_build=true
-            is_component_build=true
+            is_component_build=false
+            extra_cflags=[\"-DSKIA_DLL\"]
             skia_use_system_libpng=false
             skia_use_system_freetype2=false
             skia_use_system_libjpeg_turbo=false
@@ -96,31 +61,43 @@ jobs:
             skia_enable_pdf=false
             skia_use_libjpeg_turbo_decode=false
             skia_use_libwebp_decode=false
-          '
+          "
 
-      - name: Build Skia library
+      - name: Build static libraries
         working-directory: skia
-        run: |
-          ninja -C out/arm64 skia
+        run: ninja -C out/arm64 skia
 
-      - name: Verify built artifacts
-        working-directory: skia
+      - name: Link one standalone libskia.so
+        working-directory: skia/out/arm64
         run: |
-          LIB_PATH="out/arm64/libskia.so"
-          if [ ! -f "$LIB_PATH" ]; then
-            echo "::error::libskia.so tidak ditemukan di $LIB_PATH"
+          TOOLS="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          DEPS=$(find . -name '*.a' ! -name libskia.a)
+          "$TOOLS/aarch64-linux-android26-clang++" -shared -o libskia.so \
+            -Wl,--whole-archive libskia.a -Wl,--no-whole-archive \
+            -Wl,--start-group $DEPS -Wl,--end-group \
+            -static-libstdc++ \
+            -Wl,-soname,libskia.so \
+            -Wl,--no-undefined \
+            -Wl,-z,max-page-size=16384 \
+            -llog -landroid -lEGL -lGLESv2 -lm -ldl
+
+      - name: Verify dependencies and exports
+        working-directory: skia/out/arm64
+        run: |
+          TOOLS="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$TOOLS/llvm-readelf" -d libskia.so | grep NEEDED
+          if "$TOOLS/llvm-readelf" -d libskia.so | grep -E 'libraw_ptr|liballocator'; then
+            echo "::error::masih bergantung pada pustaka tambahan"
             exit 1
           fi
-          file "$LIB_PATH"
-          ls -lh "$LIB_PATH"
+          "$TOOLS/llvm-nm" -DC --defined-only libskia.so > exports.txt
+          grep -q 'SkCanvas::drawRect' exports.txt || { echo "::error::simbol Skia tidak diekspor"; exit 1; }
 
-      - name: Prepare artifacts for upload
+      - name: Prepare artifacts
         run: |
-          mkdir -p artifacts/include
+          mkdir -p artifacts
           cp skia/out/arm64/libskia.so artifacts/
-          cp -r skia/include artifacts/include/
-          echo "Isi direktori artifacts:"
-          find artifacts -type f | head -n 20
+          cp -r skia/include artifacts/
 
       - name: Upload Skia artifacts
         uses: actions/upload-artifact@v4
