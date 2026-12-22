@@ -18,14 +18,13 @@ jobs:
       - name: Set up Android SDK & NDK
         uses: android-actions/setup-android@v3
         with:
-          # Menginstal NDK terbaru yang tersedia di runner.
-          # Jika butuh versi spesifik, ganti dengan: ndk-version: '26.3.11579264'
-          packages: 'ndk;latest'
+          # Versi NDK spesifik (r26d, LTS stabil). Jangan gunakan "latest".
+          # Daftar versi: https://developer.android.com/ndk/downloads
+          packages: 'ndk;26.3.11579264'
 
       - name: Detect NDK Path
         id: ndk
         run: |
-          # Mencari direktori NDK yang baru saja diinstal
           NDK_PATH=$(ls -d $ANDROID_HOME/ndk/* 2>/dev/null | sort -V | tail -n 1)
           if [ -z "$NDK_PATH" ]; then
             echo "::error::NDK tidak ditemukan di $ANDROID_HOME/ndk"
@@ -34,12 +33,25 @@ jobs:
           echo "path=$NDK_PATH" >> $GITHUB_OUTPUT
           echo "Menggunakan NDK: $NDK_PATH"
 
+      - name: Cache Skia dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            skia/third_party/externals
+            skia/.git
+          key: skia-deps-${{ hashFiles('skia/DEPS') }}
+          restore-keys: |
+            skia-deps-
+
       - name: Clone Skia (shallow)
         run: |
           # --depth 1 untuk mempercepat clone (tidak butuh sejarah penuh)
           git clone --depth 1 https://skia.googlesource.com/skia.git skia
-          cd skia
-          # Sinkronkan dependensi dengan retry loop untuk mengatasi kegagalan jaringan
+
+      - name: Sync Skia dependencies (with retry)
+        working-directory: skia
+        run: |
+          # Retry loop: git-sync-deps sering gagal karena masalah jaringan/thread
           for i in 1 2 3; do
             echo "Menjalankan git-sync-deps (percobaan $i/3)..."
             if python3 tools/git-sync-deps; then
@@ -61,11 +73,12 @@ jobs:
           # Argumen GN:
           # - ndk: path absolut ke NDK
           # - target_os="android": menargetkan Android
-          # - target_cpu="arm64": arsitektur ARM64 (sesuaikan untuk ABI lain)
+          # - target_cpu="arm64": arsitektur ARM64
           # - is_official_build=true: build rilis teroptimasi
           # - is_component_build=true: menghasilkan libskia.so (shared library)
           # - skia_enable_pdf=false: menonaktifkan PDF untuk mengurangi ukuran
-          # - skia_use_libjpeg_turbo_decode=false: menonaktifkan decoder JPEG (opsional)
+          # - skia_use_libjpeg_turbo_decode=false: menonaktifkan decoder JPEG
+          # - skia_use_libwebp_decode=false: menonaktifkan decoder WebP
           bin/gn gen out/arm64 --args='
             ndk="${{ steps.ndk.outputs.path }}"
             target_os="android"
@@ -74,6 +87,7 @@ jobs:
             is_component_build=true
             skia_enable_pdf=false
             skia_use_libjpeg_turbo_decode=false
+            skia_use_libwebp_decode=false
           '
 
       - name: Build Skia library
@@ -85,7 +99,6 @@ jobs:
       - name: Verify built artifacts
         working-directory: skia
         run: |
-          # Pastikan libskia.so ada dan merupakan file ELF yang valid
           LIB_PATH="out/arm64/libskia.so"
           if [ ! -f "$LIB_PATH" ]; then
             echo "::error::libskia.so tidak ditemukan di $LIB_PATH"
@@ -97,12 +110,8 @@ jobs:
       - name: Prepare artifacts for upload
         run: |
           mkdir -p artifacts/include
-          # Salin library
           cp skia/out/arm64/libskia.so artifacts/
-          # Salin header (direktori include dari Skia)
           cp -r skia/include artifacts/include/
-          # (Opsional) Salin file .so dependensi lain jika ada
-          # cp skia/out/arm64/*.so artifacts/ 2>/dev/null || true
           echo "Isi direktori artifacts:"
           find artifacts -type f | head -n 20
 
