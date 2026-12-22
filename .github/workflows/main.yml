@@ -39,6 +39,10 @@ jobs:
       - name: Generate GN build files
         working-directory: skia
         run: |
+          # Perubahan kunci vs versi sebelumnya:
+          #   + skia_enable_gpu=false         → matikan Ganesh/Graphite/Vulkan/GL/VMA
+          #   + skia_use_partition_alloc=false → matikan allocator shim (__real_*)
+          #   - linkLibraries -lEGL -lGLESv2  → tidak perlu tanpa GPU
           bin/gn gen out/arm64 --args="
             ndk=\"$ANDROID_HOME/ndk/$NDK_VERSION\"
             ndk_api=26
@@ -47,6 +51,8 @@ jobs:
             is_official_build=true
             is_component_build=false
             extra_cflags=[\"-DSKIA_DLL\"]
+            skia_enable_gpu=false
+            skia_use_partition_alloc=false
             skia_use_system_libpng=false
             skia_use_system_freetype2=false
             skia_use_system_libjpeg_turbo=false
@@ -71,7 +77,13 @@ jobs:
         working-directory: skia/out/arm64
         run: |
           TOOLS="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          DEPS=$(find . -name '*.a' ! -name libskia.a)
+          # Kumpulkan semua archive statis, urutkan unik (hindari duplikat dari subdir)
+          DEPS=$(find . -name '*.a' ! -name libskia.a | sort -u | tr '\n' ' ')
+          echo "=== Archives yang akan di-link ==="
+          echo "$DEPS" | tr ' ' '\n' | sort -u
+          echo "=== Jumlah archive ==="
+          echo "$DEPS" | wc -w
+
           "$TOOLS/aarch64-linux-android26-clang++" -shared -o libskia.so \
             -Wl,--whole-archive libskia.a -Wl,--no-whole-archive \
             -Wl,--start-group $DEPS -Wl,--end-group \
@@ -79,19 +91,25 @@ jobs:
             -Wl,-soname,libskia.so \
             -Wl,--no-undefined \
             -Wl,-z,max-page-size=16384 \
-            -llog -landroid -lEGL -lGLESv2 -lm -ldl
+            -llog -landroid -lm -ldl
 
       - name: Verify dependencies and exports
         working-directory: skia/out/arm64
         run: |
           TOOLS="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "=== NEEDED libraries ==="
           "$TOOLS/llvm-readelf" -d libskia.so | grep NEEDED
+
           if "$TOOLS/llvm-readelf" -d libskia.so | grep -E 'libraw_ptr|liballocator'; then
             echo "::error::masih bergantung pada pustaka tambahan"
             exit 1
           fi
+
           "$TOOLS/llvm-nm" -DC --defined-only libskia.so > exports.txt
-          grep -q 'SkCanvas::drawRect' exports.txt || { echo "::error::simbol Skia tidak diekspor"; exit 1; }
+          wc -l exports.txt
+          # Cek beberapa simbol penting untuk memastikan Skia ter-export
+          grep -q 'SkCanvas::drawRect' exports.txt || { echo "::error::SkCanvas::drawRect tidak diekspor"; exit 1; }
+          grep -q 'SkBitmap::SkBitmap'  exports.txt || { echo "::error::SkBitmap tidak diekspor"; exit 1; }
 
       - name: Prepare artifacts
         run: |
