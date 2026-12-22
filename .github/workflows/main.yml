@@ -36,15 +36,9 @@ jobs:
           done
           [ -x bin/gn ] || python3 bin/fetch-gn
 
-      - name: Generate GN build files
+      - name: Generate GN build files (GPU disabled)
         working-directory: skia
         run: |
-          # Kunci perbaikan:
-          # - is_official_build=false  : agar skia_enable_gpu=false dihormati
-          # - is_debug=false           : tetap release build (-O2)
-          # - skia_enable_gpu/ganesh/graphite=false : matikan GPU 2x (belt & suspenders)
-          # - skia_use_vulkan/gl/metal=false : matikan backend GPU
-          # - extra_cflags -O2         : pastikan optimasi release tetap aktif
           bin/gn gen out/arm64 --args="
             ndk=\"$ANDROID_HOME/ndk/$NDK_VERSION\"
             ndk_api=26
@@ -76,36 +70,48 @@ jobs:
             skia_use_libwebp_decode=false
           "
 
-      - name: Verify GN args took effect
+      - name: Verify GN args actually applied (FAIL if GPU still on)
         working-directory: skia
         run: |
-          echo "=== Resolved GN values ==="
-          bin/gn args out/arm64 --list --short | grep -E 'skia_enable_gpu|skia_enable_ganesh|skia_enable_graphite|skia_use_vulkan|skia_use_gl|is_official_build' || true
+          echo "=== Resolved GN args ==="
+          bin/gn args out/arm64 --list --short > resolved.txt
+          grep -E '^(skia_enable_gpu|skia_enable_ganesh|skia_enable_graphite|skia_use_vulkan|skia_use_gl|skia_use_metal|is_official_build|is_debug) ' resolved.txt
+
+          # Fail keras kalau salah satu flag GPU masih true
+          if grep -E '^(skia_enable_gpu|skia_enable_ganesh|skia_enable_graphite|skia_use_vulkan|skia_use_gl|skia_use_metal) = true' resolved.txt; then
+            echo "::error::Salah satu flag GPU masih = true — GN args tidak dihormati"
+            exit 1
+          fi
+          echo "OK — semua flag GPU = false."
 
       - name: Build static libraries
         working-directory: skia
         run: ninja -C out/arm64 skia
 
-      - name: Verify GPU code is absent
+      - name: Verify GPU implementation symbols absent (precise check)
         working-directory: skia/out/arm64
         run: |
           TOOLS="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          echo "=== Cek simbol GPU di libskia.a ==="
-          if "$TOOLS/llvm-nm" -C --defined-only libskia.a 2>/dev/null | grep -E 'GrGLMakeEGLInterface|SkiaVMA|GrDirectContext' | head; then
-            echo "::error::GPU code masih ada di libskia.a — gn args tidak dihormati"
+          echo "=== Cek simbol GPU-impl spesifik (BUKAN GrDirectContext type) ==="
+          # Hanya pola yang PASTI dari kode GPU-implementation:
+          # - VulkanMemoryAllocators::Make → AndroidVulkanMemoryAllocator.cpp
+          # - GrDirectContext::MakeGL / MakeVulkan → gpu/ganesh GL/Vulkan init
+          # - GrGLMakeEGLInterface → gpu/ganesh/gl/egl
+          # - glBindTexture / eglGetDisplay → GL/EGL calls
+          if "$TOOLS/llvm-nm" -C --defined-only libskia.a 2>/dev/null | \
+             grep -E 'VulkanMemoryAllocators::Make|GrDirectContext::Make(GL|Vulkan)|GrGLMakeEGLInterface::Make' | head -20; then
+            echo "::error::Masih ada implementasi GPU di libskia.a"
             exit 1
           fi
-          echo "GPU code tidak ada — bagus."
+          echo "OK — tidak ada implementasi GPU."
 
-      - name: Link one standalone libskia.so
+      - name: Link libskia.so (--no-undefined catches any leak)
         working-directory: skia/out/arm64
         run: |
           TOOLS="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
           DEPS=$(find . -name '*.a' ! -name libskia.a | sort -u | tr '\n' ' ')
-          echo "=== Archives ==="
-          echo "$DEPS"
+          echo "Archives: $DEPS"
 
-          # Tanpa GPU, tidak perlu -lEGL -lGLESv2
           "$TOOLS/aarch64-linux-android26-clang++" -shared -o libskia.so \
             -Wl,--whole-archive libskia.a -Wl,--no-whole-archive \
             -Wl,--start-group $DEPS -Wl,--end-group \
@@ -115,23 +121,27 @@ jobs:
             -Wl,-z,max-page-size=16384 \
             -llog -landroid -lm -ldl
 
-      - name: Verify dependencies and exports
+      - name: Verify final libskia.so
         working-directory: skia/out/arm64
         run: |
           TOOLS="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          echo "=== NEEDED ==="
+          echo "=== NEEDED libraries ==="
           "$TOOLS/llvm-readelf" -d libskia.so | grep NEEDED
+          echo "=== Size ==="
+          ls -lh libskia.so
 
+          # Tidak boleh ada GL/EGL/allocator
           if "$TOOLS/llvm-readelf" -d libskia.so | grep -E 'libraw_ptr|liballocator|libGLES|libEGL'; then
             echo "::error::Masih ada dependency tidak diharapkan"
             exit 1
           fi
 
+          # Simbol inti harus ada
           "$TOOLS/llvm-nm" -DC --defined-only libskia.so > exports.txt
-          echo "Jumlah exported symbols: $(wc -l < exports.txt)"
-          grep -q 'SkCanvas::drawRect' exports.txt || { echo "::error::SkCanvas::drawRect tidak ada"; exit 1; }
-          grep -q 'SkBitmap::SkBitmap'  exports.txt || { echo "::error::SkBitmap tidak ada"; exit 1; }
-          grep -q 'SkFont::setSize'     exports.txt || { echo "::error::SkFont tidak ada"; exit 1; }
+          echo "Exported symbols: $(wc -l < exports.txt)"
+          for sym in 'SkCanvas::drawRect' 'SkBitmap::SkBitmap' 'SkFont::setSize' 'SkPaint::SkPaint'; do
+            grep -q "$sym" exports.txt || { echo "::error::Simbol $sym tidak ada"; exit 1; }
+          done
           echo "Semua simbol inti ter-export."
 
       - name: Prepare artifacts
