@@ -1,7 +1,7 @@
 name: Build Skia for Android
 
 on:
-  workflow_dispatch:  # Memungkinkan pemicu manual dari tab Actions
+  workflow_dispatch:
   push:
     branches: [ main ]
 
@@ -11,6 +11,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 180
 
+    env:
+      # Pin versi NDK. Jangan mengandalkan "latest" atau deteksi otomatis.
+      NDK_VERSION: "26.3.11579264"
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -18,40 +22,36 @@ jobs:
       - name: Set up Android SDK & NDK
         uses: android-actions/setup-android@v3
         with:
-          # Versi NDK spesifik (r26d, LTS stabil). Jangan gunakan "latest".
-          # Daftar versi: https://developer.android.com/ndk/downloads
           packages: 'ndk;26.3.11579264'
 
-      - name: Detect NDK Path
+      - name: Detect NDK Path (explicit version)
         id: ndk
         run: |
-          NDK_PATH=$(ls -d $ANDROID_HOME/ndk/* 2>/dev/null | sort -V | tail -n 1)
-          if [ -z "$NDK_PATH" ]; then
-            echo "::error::NDK tidak ditemukan di $ANDROID_HOME/ndk"
+          NDK_PATH="$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}"
+          if [ ! -d "$NDK_PATH" ]; then
+            echo "::error::NDK versi ${{ env.NDK_VERSION }} tidak ditemukan di $NDK_PATH"
+            echo "Isi direktori ndk:"
+            ls -la "$ANDROID_HOME/ndk" || true
             exit 1
           fi
           echo "path=$NDK_PATH" >> $GITHUB_OUTPUT
           echo "Menggunakan NDK: $NDK_PATH"
 
-      - name: Cache Skia dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            skia/third_party/externals
-            skia/.git
-          key: skia-deps-${{ hashFiles('skia/DEPS') }}
-          restore-keys: |
-            skia-deps-
-
       - name: Clone Skia (shallow)
         run: |
-          # --depth 1 untuk mempercepat clone (tidak butuh sejarah penuh)
           git clone --depth 1 https://skia.googlesource.com/skia.git skia
+
+      - name: Cache Skia third_party externals
+        uses: actions/cache@v4
+        with:
+          path: skia/third_party/externals
+          key: skia-externals-${{ hashFiles('skia/DEPS') }}
+          restore-keys: |
+            skia-externals-
 
       - name: Sync Skia dependencies (with retry)
         working-directory: skia
         run: |
-          # Retry loop: git-sync-deps sering gagal karena masalah jaringan/thread
           for i in 1 2 3; do
             echo "Menjalankan git-sync-deps (percobaan $i/3)..."
             if python3 tools/git-sync-deps; then
@@ -67,24 +67,37 @@ jobs:
             sleep $WAIT
           done
 
+      - name: Verify third_party headers exist
+        working-directory: skia
+        run: |
+          echo "Cek header yang dibutuhkan..."
+          ls -l third_party/externals/libpng/png.h
+          ls -l third_party/externals/freetype2/include/ft2build.h
+
       - name: Generate GN build files
         working-directory: skia
         run: |
-          # Argumen GN:
-          # - ndk: path absolut ke NDK
-          # - target_os="android": menargetkan Android
-          # - target_cpu="arm64": arsitektur ARM64
-          # - is_official_build=true: build rilis teroptimasi
-          # - is_component_build=true: menghasilkan libskia.so (shared library)
-          # - skia_enable_pdf=false: menonaktifkan PDF untuk mengurangi ukuran
-          # - skia_use_libjpeg_turbo_decode=false: menonaktifkan decoder JPEG
-          # - skia_use_libwebp_decode=false: menonaktifkan decoder WebP
+          # Kunci perbaikan:
+          # - is_official_build=true mengaktifkan skia_use_system_* secara default.
+          # - Oleh karena itu, semua dependensi sistem harus di-set false agar
+          #   Skia memakai third_party/externals yang sudah di-sync.
           bin/gn gen out/arm64 --args='
             ndk="${{ steps.ndk.outputs.path }}"
             target_os="android"
             target_cpu="arm64"
             is_official_build=true
             is_component_build=true
+            skia_use_system_libpng=false
+            skia_use_system_freetype2=false
+            skia_use_system_libjpeg_turbo=false
+            skia_use_system_libwebp=false
+            skia_use_system_zlib=false
+            skia_use_system_expat=false
+            skia_use_system_icu=false
+            skia_use_system_harfbuzz=false
+            skia_use_freetype=true
+            skia_use_libpng_decode=true
+            skia_use_libpng_encode=true
             skia_enable_pdf=false
             skia_use_libjpeg_turbo_decode=false
             skia_use_libwebp_decode=false
@@ -93,7 +106,6 @@ jobs:
       - name: Build Skia library
         working-directory: skia
         run: |
-          # Target "skia" hanya membangun library inti, bukan tool atau test
           ninja -C out/arm64 skia
 
       - name: Verify built artifacts
