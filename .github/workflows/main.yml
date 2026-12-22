@@ -12,7 +12,8 @@ jobs:
     timeout-minutes: 180
 
     env:
-      NDK_VERSION: "26.3.11579264"
+      # Naikkan ke r27d agar libc++ mendukung std::lexicographical_compare_three_way
+      NDK_VERSION: "27.3.13750724"
 
     steps:
       - name: Checkout repository
@@ -21,7 +22,7 @@ jobs:
       - name: Set up Android SDK & NDK
         uses: android-actions/setup-android@v3
         with:
-          packages: 'ndk;26.3.11579264'
+          packages: 'ndk;27.3.13750724'
 
       - name: Detect NDK Path (explicit version)
         id: ndk
